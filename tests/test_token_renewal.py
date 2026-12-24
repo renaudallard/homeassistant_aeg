@@ -47,6 +47,7 @@ import pytest
 from homeassistant.const import (
     CONF_COUNTRY,
     CONF_EMAIL,
+    CONF_PASSWORD,
     EVENT_HOMEASSISTANT_FINAL_WRITE,
 )
 from homeassistant.core import Event, HomeAssistant, callback
@@ -54,7 +55,7 @@ from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.aeg import async_unload_entry
 from custom_components.aeg.api import AegApi
-from custom_components.aeg.auth import AegAuth, Tokens
+from custom_components.aeg.auth import AegAuth, IdentityProvider, Tokens
 from custom_components.aeg.const import (
     CONF_ACCESS_TOKEN,
     CONF_BASE_URL,
@@ -280,6 +281,7 @@ async def renewing(hass: HomeAssistant) -> AsyncIterator[MockConfigEntry]:
     """A loaded entry in the middle of a renewal that takes a moment longer."""
     entry = MockConfigEntry(
         domain=DOMAIN,
+        unique_id="someone@example.com",
         data={
             CONF_EMAIL: "someone@example.com",
             CONF_COUNTRY: "BE",
@@ -358,3 +360,58 @@ async def test_unloading_itself_waits_for_a_renewal(
     with patch("custom_components.aeg.async_unload_entry", unload):
         assert await hass.config_entries.async_unload(renewing.entry_id)
     assert kept == ["a-new-refresh-token"]
+
+
+@pytest.mark.parametrize(("country", "region"), [("BE", "eu"), ("US", "us")])
+async def test_signing_in_again_during_a_renewal_keeps_the_new_sign_in(
+    hass: HomeAssistant, renewing: MockConfigEntry, country: str, region: str
+) -> None:
+    """The renewal ends after the sign in, and brings the old login's pair.
+
+    Writing that over the new one lost the sign in, and with the country
+    changed it left one region's tokens beside another's address.
+    """
+    auth = AsyncMock()
+    auth.identity_provider.return_value = IdentityProvider(
+        domain="gigya.com",
+        api_key="an-api-key",
+        brand="aeg",
+        http_base_url=f"https://api.{region}.ocp.electrolux.one",
+        ws_base_url=f"wss://ws.{region}.ocp.electrolux.one",
+    )
+    auth.exchange.return_value = Tokens(
+        "a-signed-in-token", "a-signed-in-refresh-token", time.time() + 43200
+    )
+    with (
+        patch("custom_components.aeg.config_flow.AegAuth", return_value=auth),
+        patch(
+            "custom_components.aeg.config_flow.GigyaClient", return_value=AsyncMock()
+        ),
+    ):
+        flow = await renewing.start_reconfigure_flow(hass)
+        await hass.config_entries.flow.async_configure(
+            flow["flow_id"], {"next_step_id": "password"}
+        )
+        result = await hass.config_entries.flow.async_configure(
+            flow["flow_id"],
+            {
+                CONF_EMAIL: "someone@example.com",
+                CONF_COUNTRY: country,
+                CONF_PASSWORD: "hunter2",
+            },
+        )
+        assert result["reason"] == "reconfigure_successful"
+        # Loading the entry again waits for the renewal to end.
+        await hass.async_block_till_done()
+
+    assert renewing.data[CONF_REFRESH_TOKEN] == "a-signed-in-refresh-token"
+    assert renewing.data[CONF_BASE_URL] == f"https://api.{region}.ocp.electrolux.one"
+    loaded = renewing.runtime_data.api
+    assert loaded.tokens.refresh_token == "a-signed-in-refresh-token"
+
+    # What is loaded now has its renewals kept, and not only the first.
+    for turn in ("first", "second"):
+        pair = Tokens(f"the-{turn}-token", f"the-{turn}-refresh-token", time.time())
+        with patch.object(AegAuth, "refresh", return_value=pair):
+            await loaded._renew(rejected=loaded.tokens.access_token)
+        assert renewing.data[CONF_REFRESH_TOKEN] == pair.refresh_token

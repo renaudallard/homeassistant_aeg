@@ -101,8 +101,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: AegConfigEntry) -> bool:
         expires_at=entry.data[CONF_EXPIRES_AT],
     )
 
+    held = tokens.refresh_token
+
     async def store(renewed: Tokens) -> None:
-        """Write a renewed pair back to the entry."""
+        """Write a renewed pair back to the entry.
+
+        Unless it holds a pair this renewal did not come from. Signing in
+        again while one is under way puts another login's there, for what may
+        be another region, and that is the one to keep.
+        """
+        nonlocal held
+        if entry.data[CONF_REFRESH_TOKEN] != held:
+            _LOGGER.debug("signed in again during a renewal, keeping the new sign in")
+            return
+        held = renewed.refresh_token
         hass.config_entries.async_update_entry(
             entry,
             data={
