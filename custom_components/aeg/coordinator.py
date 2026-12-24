@@ -58,7 +58,7 @@ from .capability import (
     platform_for,
     value_at,
 )
-from .const import BRANDS, DOMAIN
+from .const import BRANDS, CONF_REFRESH_TOKEN, DOMAIN
 from .errors import AegAuthError, AegError, AegRefused
 from .http import tag
 from .triggers import Override, evaluate
@@ -373,7 +373,7 @@ class AegCoordinator(DataUpdateCoordinator[dict[str, Appliance]]):
             # for the same answer again.
             self._listed = listed
         except AegAuthError as err:
-            raise ConfigEntryAuthFailed(str(err)) from err
+            raise self._refused(err) from err
         except AegError as err:
             raise UpdateFailed(str(err)) from err
 
@@ -437,6 +437,23 @@ class AegCoordinator(DataUpdateCoordinator[dict[str, Appliance]]):
             _LOGGER.debug("%s will not say what it is: %s", tag(appliance_id), err)
             return {}
 
+    def _refused(self, err: AegAuthError) -> Exception:
+        """Ask for a new sign in, unless there has just been one.
+
+        A look begun before it goes on with the login it had, and that being
+        refused says nothing of the one the entry holds by now. The entry is
+        on its way to being loaded again then. One that is loaded has nothing
+        coming to put it right, however its tokens came to differ, so it asks.
+        """
+        entry = self.config_entry
+        if (
+            entry is not None
+            and entry.state is not ConfigEntryState.LOADED
+            and entry.data[CONF_REFRESH_TOKEN] != self.api.tokens.refresh_token
+        ):
+            return UpdateFailed(str(err))
+        return ConfigEntryAuthFailed(str(err))
+
     async def _async_update_data(self) -> dict[str, Appliance]:
         listed, self._listed = self._listed, None
         meanwhile: list[dict[str, Any]] = []
@@ -452,7 +469,7 @@ class AegCoordinator(DataUpdateCoordinator[dict[str, Appliance]]):
                 # again without a reload has to come every half minute.
                 await self.stop_stream()
                 self.update_interval = SCAN_INTERVAL
-                raise ConfigEntryAuthFailed(str(err)) from err
+                raise self._refused(err) from err
             except AegError as err:
                 # Every entity on the account is unavailable until a look
                 # works, so the next one cannot wait ten minutes because the

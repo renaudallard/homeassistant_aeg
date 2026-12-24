@@ -41,14 +41,16 @@ import pytest
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ConfigEntryAuthFailed, ConfigEntryNotReady
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_fire_time_changed,
 )
 
+from custom_components.aeg.auth import Tokens
 from custom_components.aeg.capability import Capability
-from custom_components.aeg.const import DOMAIN
+from custom_components.aeg.const import CONF_REFRESH_TOKEN, DOMAIN
 from custom_components.aeg.coordinator import (
     SCAN_INTERVAL,
     SCAN_INTERVAL_STREAMING,
@@ -432,9 +434,10 @@ async def test_a_look_that_fails_is_tried_again_soon(hass: HomeAssistant) -> Non
 
 async def test_a_signed_out_account_closes_the_stream(hass: HomeAssistant) -> None:
     """Otherwise it offers the refused token every half minute until it expires."""
-    entry = MockConfigEntry(domain=DOMAIN, data={})
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_REFRESH_TOKEN: "a-token"})
     entry.add_to_hass(hass)
     api = AsyncMock()
+    api.tokens = Tokens("an-access-token", "a-token", 0.0)
     api.authorization = AsyncMock(return_value="Bearer a-token")
     api.seconds_until_renewal = MagicMock(return_value=43200.0)
     api.appliances.side_effect = AegAuthError("signed out")
@@ -454,6 +457,66 @@ async def test_a_signed_out_account_closes_the_stream(hass: HomeAssistant) -> No
     assert not entry._background_tasks
     # Nothing is pushed any more, so a look that works again has to be soon.
     assert coordinator.update_interval == SCAN_INTERVAL
+
+
+def _refused_look(
+    hass: HomeAssistant, replaced: bool
+) -> tuple[MockConfigEntry, AegCoordinator]:
+    """A look the cloud refuses, the entry's token replaced or not meanwhile."""
+    entry = MockConfigEntry(domain=DOMAIN, data={CONF_REFRESH_TOKEN: "a-token"})
+    entry.add_to_hass(hass)
+    api = AsyncMock()
+    api.tokens = Tokens("an-access-token", "a-token", 0.0)
+
+    async def refused() -> None:
+        if replaced:
+            hass.config_entries.async_update_entry(
+                entry, data={CONF_REFRESH_TOKEN: "a-signed-in-token"}
+            )
+        raise AegAuthError("signed out")
+
+    api.appliances.side_effect = refused
+    return entry, AegCoordinator(hass, entry, api, MagicMock())
+
+
+@pytest.mark.parametrize(
+    ("replaced", "state", "asks"),
+    [
+        (False, ConfigEntryState.LOADED, True),
+        (True, ConfigEntryState.UNLOAD_IN_PROGRESS, False),
+        (True, ConfigEntryState.LOADED, True),
+    ],
+)
+async def test_a_refused_look_asks_to_sign_in_unless_somebody_just_has(
+    hass: HomeAssistant, replaced: bool, state: ConfigEntryState, asks: bool
+) -> None:
+    """Loading the entry again clears the prompts there are, and then waits.
+
+    A look still going on the old login was refused after that, and asked for
+    a sign in that had just been done. With the entry loaded nobody has: a
+    command outliving a reload can replace the token too, and the entry would
+    stay unavailable without a word.
+    """
+    entry, coordinator = _refused_look(hass, replaced)
+    entry.mock_state(hass, state)
+    with patch.object(entry, "async_start_reauth_if_available") as reauth:
+        await coordinator.async_refresh()
+    assert reauth.called is asks
+    assert not coordinator.last_update_success
+
+
+@pytest.mark.parametrize(
+    ("replaced", "outcome"),
+    [(False, ConfigEntryAuthFailed), (True, ConfigEntryNotReady)],
+)
+async def test_a_refused_setup_asks_to_sign_in_unless_somebody_just_has(
+    hass: HomeAssistant, replaced: bool, outcome: type[Exception]
+) -> None:
+    """The same while the entry is being set up, where the account is listed."""
+    entry, coordinator = _refused_look(hass, replaced)
+    entry.mock_state(hass, ConfigEntryState.SETUP_IN_PROGRESS)
+    with pytest.raises(outcome):
+        await coordinator.async_config_entry_first_refresh()
 
 
 @pytest.mark.parametrize(
