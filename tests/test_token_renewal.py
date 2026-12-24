@@ -39,7 +39,9 @@ import asyncio
 import gc
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
+from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -61,6 +63,7 @@ from custom_components.aeg.auth import AegAuth, IdentityProvider, Tokens
 from custom_components.aeg.const import (
     CONF_ACCESS_TOKEN,
     CONF_BASE_URL,
+    CONF_BRAND,
     CONF_EXPIRES_AT,
     CONF_REFRESH_TOKEN,
     CONF_WS_URL,
@@ -351,11 +354,7 @@ def answered() -> asyncio.Event:
     return asyncio.Event()
 
 
-@pytest.fixture
-async def renewing(
-    hass: HomeAssistant, answered: asyncio.Event
-) -> AsyncIterator[MockConfigEntry]:
-    """A loaded entry in the middle of a renewal."""
+def _entry(hass: HomeAssistant, **more: str) -> MockConfigEntry:
     entry = MockConfigEntry(
         domain=DOMAIN,
         unique_id="someone@example.com",
@@ -363,19 +362,19 @@ async def renewing(
             CONF_EMAIL: "someone@example.com",
             CONF_COUNTRY: "BE",
             CONF_BASE_URL: "https://api.eu.ocp.electrolux.one",
-            CONF_WS_URL: "wss://ws.eu.ocp.electrolux.one",
             CONF_ACCESS_TOKEN: "an-access-token",
             CONF_REFRESH_TOKEN: "a-refresh-token",
             CONF_EXPIRES_AT: time.time() + 43200,
+            **more,
         },
     )
     entry.add_to_hass(hass)
-    asked = asyncio.Event()
+    return entry
 
-    async def refresh(self: AegAuth, tokens: Tokens) -> Tokens:
-        asked.set()
-        await answered.wait()
-        return Tokens("a-new-token", "a-new-refresh-token", time.time() + 43200)
+
+@contextmanager
+def _washing_machine() -> Iterator[None]:
+    """An account with a washing machine on it, and no stream opened."""
 
     def answer(name: str) -> AsyncMock:
         return AsyncMock(
@@ -383,12 +382,28 @@ async def renewing(
         )
 
     with (
-        patch.object(AegAuth, "refresh", refresh),
         patch.object(AegApi, "appliances", answer("wm-appliances")),
         patch.object(AegApi, "capabilities", answer("wm-capabilities")),
         patch.object(AegApi, "appliance_info", answer("wm-info")),
         patch("custom_components.aeg.coordinator.AegStream", autospec=True),
     ):
+        yield
+
+
+@pytest.fixture
+async def renewing(
+    hass: HomeAssistant, answered: asyncio.Event
+) -> AsyncIterator[MockConfigEntry]:
+    """A loaded entry in the middle of a renewal."""
+    entry = _entry(hass, **{CONF_WS_URL: "wss://ws.eu.ocp.electrolux.one"})
+    asked = asyncio.Event()
+
+    async def refresh(self: AegAuth, tokens: Tokens) -> Tokens:
+        asked.set()
+        await answered.wait()
+        return Tokens("a-new-token", "a-new-refresh-token", time.time() + 43200)
+
+    with patch.object(AegAuth, "refresh", refresh), _washing_machine():
         assert await hass.config_entries.async_setup(entry.entry_id)
         await hass.async_block_till_done()
         asking = asyncio.create_task(
@@ -522,6 +537,50 @@ async def test_removing_an_account_forgets_its_client(
     assert not hass.data[_CLIENTS]
 
 
+def _provider(region: str) -> IdentityProvider:
+    return IdentityProvider(
+        domain="gigya.com",
+        api_key="an-api-key",
+        brand="aeg",
+        http_base_url=f"https://api.{region}.ocp.electrolux.one",
+        ws_base_url=f"wss://ws.{region}.ocp.electrolux.one",
+    )
+
+
+async def _sign_in_again(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    provider: IdentityProvider,
+    account: dict[str, str],
+) -> None:
+    """Go through the page for it, which schedules a reload of the entry."""
+    auth = AsyncMock()
+    auth.identity_provider.return_value = provider
+    auth.exchange.return_value = Tokens(
+        "a-signed-in-token", "a-signed-in-refresh-token", time.time() + 43200
+    )
+    with (
+        patch("custom_components.aeg.config_flow.AegAuth", return_value=auth),
+        patch(
+            "custom_components.aeg.config_flow.GigyaClient", return_value=AsyncMock()
+        ),
+    ):
+        flow = await entry.start_reconfigure_flow(hass)
+        await hass.config_entries.flow.async_configure(
+            flow["flow_id"], {"next_step_id": "password"}
+        )
+        result = await hass.config_entries.flow.async_configure(
+            flow["flow_id"],
+            {
+                CONF_EMAIL: "someone@example.com",
+                CONF_COUNTRY: "BE",
+                CONF_PASSWORD: "hunter2",
+                **account,
+            },
+        )
+    assert result["reason"] == "reconfigure_successful"
+
+
 @pytest.mark.parametrize(("country", "region"), [("BE", "eu"), ("US", "us")])
 async def test_signing_in_again_during_a_renewal_keeps_the_new_sign_in(
     hass: HomeAssistant,
@@ -535,39 +594,10 @@ async def test_signing_in_again_during_a_renewal_keeps_the_new_sign_in(
     Writing that over the new one lost the sign in, and with the country
     changed it left one region's tokens beside another's address.
     """
-    auth = AsyncMock()
-    auth.identity_provider.return_value = IdentityProvider(
-        domain="gigya.com",
-        api_key="an-api-key",
-        brand="aeg",
-        http_base_url=f"https://api.{region}.ocp.electrolux.one",
-        ws_base_url=f"wss://ws.{region}.ocp.electrolux.one",
-    )
-    auth.exchange.return_value = Tokens(
-        "a-signed-in-token", "a-signed-in-refresh-token", time.time() + 43200
-    )
-    with (
-        patch("custom_components.aeg.config_flow.AegAuth", return_value=auth),
-        patch(
-            "custom_components.aeg.config_flow.GigyaClient", return_value=AsyncMock()
-        ),
-    ):
-        flow = await renewing.start_reconfigure_flow(hass)
-        await hass.config_entries.flow.async_configure(
-            flow["flow_id"], {"next_step_id": "password"}
-        )
-        result = await hass.config_entries.flow.async_configure(
-            flow["flow_id"],
-            {
-                CONF_EMAIL: "someone@example.com",
-                CONF_COUNTRY: country,
-                CONF_PASSWORD: "hunter2",
-            },
-        )
-        assert result["reason"] == "reconfigure_successful"
-        # Loading the entry again waits for the renewal to end.
-        answered.set()
-        await hass.async_block_till_done()
+    await _sign_in_again(hass, renewing, _provider(region), {CONF_COUNTRY: country})
+    # Loading the entry again waits for the renewal to end.
+    answered.set()
+    await hass.async_block_till_done()
 
     assert renewing.data[CONF_REFRESH_TOKEN] == "a-signed-in-refresh-token"
     assert renewing.data[CONF_BASE_URL] == f"https://api.{region}.ocp.electrolux.one"
@@ -580,3 +610,54 @@ async def test_signing_in_again_during_a_renewal_keeps_the_new_sign_in(
         with patch.object(AegAuth, "refresh", return_value=pair):
             await loaded._renew(rejected=loaded.tokens.access_token)
         assert renewing.data[CONF_REFRESH_TOKEN] == pair.refresh_token
+
+
+@pytest.mark.parametrize("named", [True, False])
+@pytest.mark.parametrize("during", ["the first look", "the lookup"])
+@pytest.mark.parametrize("account", [{CONF_COUNTRY: "US"}, {CONF_BRAND: "electrolux"}])
+async def test_moving_account_during_a_setup_keeps_the_new_stream(
+    hass: HomeAssistant, account: dict[str, str], during: str, named: bool
+) -> None:
+    """An entry without a stream address looks up where it is, once.
+
+    The answer for the old country came in after the sign in and was kept, in
+    place of the new address or of none, and is never asked for again.
+    """
+    entry = _entry(hass)
+    asked = asyncio.Event()
+    signed_in = asyncio.Event()
+
+    async def held_up(at: str) -> None:
+        if at == during:
+            asked.set()
+            await signed_in.wait()
+
+    listing = json.loads((FIXTURES / "wm-appliances.json").read_text())
+
+    async def look(self: AegApi) -> Any:
+        await held_up("the first look")
+        return listing
+
+    async def look_up(self: AegAuth) -> IdentityProvider:
+        if (self._country, self._brand.key) != ("BE", "aeg"):
+            return _provider("us")
+        await held_up("the lookup")
+        return _provider("eu")
+
+    with (
+        _washing_machine(),
+        patch.object(AegApi, "appliances", look),
+        patch.object(AegAuth, "identity_provider", look_up),
+    ):
+        setup = hass.async_create_task(hass.config_entries.async_setup(entry.entry_id))
+        async with asyncio.timeout(5):
+            await asked.wait()
+        us = _provider("us")
+        await _sign_in_again(
+            hass, entry, us if named else replace(us, ws_base_url=""), account
+        )
+        signed_in.set()
+        await setup
+        await hass.async_block_till_done()
+        assert entry.state is ConfigEntryState.LOADED
+        assert entry.data[CONF_WS_URL] == us.ws_base_url

@@ -58,6 +58,7 @@ from .const import (
     CONF_REFRESH_TOKEN,
     CONF_WS_URL,
     DOMAIN,
+    Brand,
     brand_for,
 )
 from .coordinator import AegCoordinator, capability_store
@@ -179,7 +180,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: AegConfigEntry) -> bool:
     coordinator = AegCoordinator(hass, entry, api, session)
     await coordinator.async_config_entry_first_refresh()
 
-    coordinator.start_stream(await _stream_url(hass, entry, auth))
+    coordinator.start_stream(await _stream_url(hass, entry, auth, (country, brand)))
     # Should the rest of this setup raise, Home Assistant runs these before it
     # gives up on the entry, so a connection to the cloud cannot outlive the
     # entry that opened it.
@@ -247,12 +248,21 @@ def _forget_what_is_gone(
         registry.async_remove(existing.entity_id)
 
 
-async def _stream_url(hass: HomeAssistant, entry: AegConfigEntry, auth: AegAuth) -> str:
+async def _stream_url(
+    hass: HomeAssistant,
+    entry: AegConfigEntry,
+    auth: AegAuth,
+    asked_for: tuple[str, Brand],
+) -> str:
     """Where the cloud pushes changes for this account.
 
     Entries made before there was a stream do not have it, so it is looked up
     and kept. One the lookup names none for is asked again on the next start.
     Without it the integration polls, which is worse but works.
+
+    Signing in again since this setup began can move the entry to another
+    country or brand than the one asked for here. That loads the entry again,
+    which finds its own, so this one is dropped.
     """
     stored = entry.data.get(CONF_WS_URL)
     if stored:
@@ -261,6 +271,8 @@ async def _stream_url(hass: HomeAssistant, entry: AegConfigEntry, auth: AegAuth)
         url = (await auth.identity_provider()).ws_base_url
     except AegError as err:
         _LOGGER.debug("no endpoint to stream from, polling instead: %s", err)
+        return ""
+    if (entry.data[CONF_COUNTRY], brand_for(entry.data.get(CONF_BRAND))) != asked_for:
         return ""
     hass.config_entries.async_update_entry(entry, data={**entry.data, CONF_WS_URL: url})
     return url
