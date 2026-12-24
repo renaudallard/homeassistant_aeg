@@ -278,6 +278,25 @@ async def test_settling_waits_for_a_renewal_to_be_kept() -> None:
     await api.settle()
 
 
+async def test_a_closed_client_makes_do_with_what_is_left_of_its_token() -> None:
+    """A command sent as Home Assistant stops, by an automation for one.
+
+    A token is renewed a minute before it runs out, and works until then.
+    """
+    auth = AsyncMock()
+    nearly = Tokens("an-access-token", "a-refresh-token", time.time() + 30)
+    api = _api(auth, nearly)
+    api.close()
+    assert await api.authorization() == "Bearer an-access-token"
+
+    dead = Tokens("an-access-token", "a-refresh-token", time.time() - 10)
+    api = _api(auth, dead)
+    api.close()
+    with pytest.raises(AegConnectionError):
+        await api.authorization()
+    auth.refresh.assert_not_called()
+
+
 async def test_a_renewal_failing_after_its_caller_has_gone_is_not_an_error() -> None:
     """The entry going away cancels whoever asked, and the network can be down.
 
@@ -304,8 +323,8 @@ async def test_a_renewal_failing_after_its_caller_has_gone_is_not_an_error() -> 
     with pytest.raises(asyncio.CancelledError):
         await asking
 
-    # Unloading waits for it too, may be stopped doing so, and never hears of
-    # the failure, which is for whoever asked.
+    # Loading the entry again waits for it too, may be stopped doing so, and
+    # never hears of the failure, which is for whoever asked.
     stopped = asyncio.create_task(api.settle())
     settling = asyncio.create_task(api.settle())
     await asyncio.sleep(0)

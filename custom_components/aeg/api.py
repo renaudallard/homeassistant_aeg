@@ -134,7 +134,7 @@ class AegApi:
         """
         if self._renewal is None or self._renewal.done():
             if self._closed:
-                raise AegConnectionError("not renewed, the account is being unloaded")
+                raise AegConnectionError("not renewed, this client is being closed")
             self._renewal = asyncio.create_task(self._refresh_and_store())
             # Read, so that a failure nobody stayed to hear about is not
             # reported as one nobody retrieved.
@@ -165,13 +165,14 @@ class AegApi:
         """
         renewal = self._renewal
         if renewal is not None and not renewal.done():
-            # How it went is for whoever asked for it. Unloading only needs
-            # it over with.
+            # How it went is for whoever asked for it. Loading the entry again
+            # or stopping only needs it over with.
             await asyncio.wait({renewal})
 
     async def _access_token(self) -> str:
         async with self._lock:
-            if self._tokens.expired:
+            # One that starts no renewal makes do with what is left of a token.
+            if self._tokens.expired and not (self._closed and self._tokens.usable):
                 try:
                     await self._renewed()
                 except AegTooManyRequests:
