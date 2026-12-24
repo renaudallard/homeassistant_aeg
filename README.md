@@ -458,11 +458,12 @@ The refresh token rotates on every renewal, so whatever holds it has to write
 the new one back; the client reports each new pair through a listener for that
 reason. Renewing a token that was issued moments earlier is refused with a 429,
 which is not a failure while the token in hand still works, so it is kept. A
-renewal under way when the entry is unloaded or reloaded, or when Home Assistant
-stops, is waited for, so the next start reads the new pair rather than the one
-it has just spent. That can hold up a reload or a stop for as long as the cloud
-takes to answer, thirty seconds at most. Signing in again while one is under way
-keeps the new sign in, and what the renewal brings back is dropped.
+renewal under way when the entry is unloaded goes on, and loading the entry again
+or stopping Home Assistant waits for it, so the next start reads the new pair
+rather than the one it has just spent. That can hold up a reload or a stop for as
+long as the cloud takes to answer, thirty seconds at most. The client that is
+going away starts no other renewal. Signing in again while one is under way keeps
+the new sign in, and what the renewal brings back is dropped.
 
 ## Branding
 

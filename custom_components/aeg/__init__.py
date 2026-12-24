@@ -33,16 +33,19 @@ a pair that is not written back leaves the account unreachable after a restart.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import CONF_COUNTRY, EVENT_HOMEASSISTANT_STOP, Platform
-from homeassistant.core import Event, HomeAssistant
+from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.loader import async_get_integration
+from homeassistant.util.hass_dict import HassKey
 
 from . import cards
 from .api import AegApi
@@ -75,6 +78,10 @@ PLATFORMS: list[Platform] = [
 ]
 
 
+# The last client of each entry, which outlives its unloading.
+_CLIENTS: HassKey[dict[str, AegApi]] = HassKey(f"{DOMAIN}_clients")
+
+
 @dataclass
 class AegData:
     """What an entry needs while it is loaded."""
@@ -86,8 +93,35 @@ class AegData:
 type AegConfigEntry = ConfigEntry[AegData]
 
 
+@callback
+def _clients(hass: HomeAssistant) -> dict[str, AegApi]:
+    """The last client of each entry, whose renewals a stop waits for."""
+    if _CLIENTS in hass.data:
+        return hass.data[_CLIENTS]
+    clients = hass.data[_CLIENTS] = {}
+
+    async def keep_renewals(_event: Event) -> None:
+        """Home Assistant does not wait for a task it does not know of."""
+        for api in clients.values():
+            api.close()
+        await asyncio.gather(*(api.settle() for api in clients.values()))
+
+    hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, keep_renewals)
+    return clients
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: AegConfigEntry) -> bool:
     """Set up an AEG account."""
+    clients = _clients(hass)
+    if previous := clients.get(entry.entry_id):
+        # A renewal can outlast the unloading, and brings the token to go on
+        # with. It is waited for here and not there, because an unload that is
+        # cancelled leaves the entry stuck until Home Assistant restarts.
+        await previous.settle()
+    if hass.is_stopping:
+        # The stop has been through the clients, and would not wait for a
+        # renewal of this one.
+        raise ConfigEntryNotReady("Home Assistant is stopping")
     version = (await async_get_integration(hass, DOMAIN)).version or "0"
     await cards.register(hass, version)
     session = async_get_clientsession(hass)
@@ -111,6 +145,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: AegConfigEntry) -> bool:
         be another region, and that is the one to keep.
         """
         nonlocal held
+        if hass.config_entries.async_get_entry(entry.entry_id) is None:
+            # Removed meanwhile, and there is nothing left to write it to.
+            return
         if entry.data[CONF_REFRESH_TOKEN] != held:
             _LOGGER.debug("signed in again during a renewal, keeping the new sign in")
             return
@@ -134,22 +171,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: AegConfigEntry) -> bool:
         on_tokens=store,
         brand=brand,
     )
-    # A renewal still under way when the entry goes, including when setting
-    # it up fails and is tried again, is finished before the tokens are read
-    # for the next try.
-    entry.async_on_unload(api.settle)
-
-    async def settle_at_stop(_event: Event) -> None:
-        """Keep a renewal under way when Home Assistant stops.
-
-        Stopping does not unload the entry, and Home Assistant does not know
-        of the renewal, which is a task of its own, to wait for it.
-        """
-        await api.settle()
-
-    entry.async_on_unload(
-        hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, settle_at_stop)
-    )
+    clients[entry.entry_id] = api
+    entry.async_on_unload(api.close)
 
     # The first refresh reads what every appliance can do and what it is
     # doing, and proves the stored tokens still work while it is at it.
@@ -270,6 +293,7 @@ async def async_remove_config_entry_device(
 
 async def async_remove_entry(hass: HomeAssistant, entry: AegConfigEntry) -> None:
     """Leave nothing behind when an account is removed."""
+    _clients(hass).pop(entry.entry_id, None)
     await capability_store(hass, entry).async_remove()
 
 
@@ -281,14 +305,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: AegConfigEntry) -> bool
     it to that keeps a pushed change from arriving while the entities it would
     be about are being taken away. Nothing more is arranged from here on
     either, since a look already under way is let finish.
-
-    A renewal is waited for here as well as in the callback above, which Home
-    Assistant gives up on after ten seconds and the cloud may take longer. It
-    comes last, once no entity is left to send something that starts another.
     """
     coordinator = entry.runtime_data.coordinator
     coordinator.stop_waiting()
     await coordinator.stop_stream()
-    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
-    await entry.runtime_data.api.settle()
-    return unloaded
+    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)

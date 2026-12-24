@@ -98,6 +98,7 @@ def api() -> AsyncMock:
     # of the two answers that has to go on working.
     mock.appliance_info.return_value = {}
     mock.seconds_until_renewal = lambda: 43200.0
+    mock.close = lambda: None
     return mock
 
 

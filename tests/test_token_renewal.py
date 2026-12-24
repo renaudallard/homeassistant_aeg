@@ -45,16 +45,17 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import (
     CONF_COUNTRY,
     CONF_EMAIL,
     CONF_PASSWORD,
     EVENT_HOMEASSISTANT_FINAL_WRITE,
 )
-from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.core import CoreState, Event, HomeAssistant, callback
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.aeg import async_unload_entry
+from custom_components.aeg import _CLIENTS
 from custom_components.aeg.api import AegApi
 from custom_components.aeg.auth import AegAuth, IdentityProvider, Tokens
 from custom_components.aeg.const import (
@@ -326,8 +327,16 @@ async def test_a_renewal_failing_after_its_caller_has_gone_is_not_an_error() -> 
 
 
 @pytest.fixture
-async def renewing(hass: HomeAssistant) -> AsyncIterator[MockConfigEntry]:
-    """A loaded entry in the middle of a renewal that takes a moment longer."""
+def answered() -> asyncio.Event:
+    """Set when the cloud answers the renewal under way."""
+    return asyncio.Event()
+
+
+@pytest.fixture
+async def renewing(
+    hass: HomeAssistant, answered: asyncio.Event
+) -> AsyncIterator[MockConfigEntry]:
+    """A loaded entry in the middle of a renewal."""
     entry = MockConfigEntry(
         domain=DOMAIN,
         unique_id="someone@example.com",
@@ -346,7 +355,7 @@ async def renewing(hass: HomeAssistant) -> AsyncIterator[MockConfigEntry]:
 
     async def refresh(self: AegAuth, tokens: Tokens) -> Tokens:
         asked.set()
-        await asyncio.sleep(0.2)
+        await answered.wait()
         return Tokens("a-new-token", "a-new-refresh-token", time.time() + 43200)
 
     def answer(name: str) -> AsyncMock:
@@ -369,11 +378,12 @@ async def renewing(hass: HomeAssistant) -> AsyncIterator[MockConfigEntry]:
         await asked.wait()
         assert entry.data[CONF_REFRESH_TOKEN] == "a-refresh-token"
         yield entry
+        answered.set()
         await asking
 
 
 async def test_a_renewal_under_way_at_a_stop_is_kept(
-    hass: HomeAssistant, renewing: MockConfigEntry
+    hass: HomeAssistant, renewing: MockConfigEntry, answered: asyncio.Event
 ) -> None:
     """Home Assistant writes the entries a last time and is gone.
 
@@ -387,33 +397,114 @@ async def test_a_renewal_under_way_at_a_stop_is_kept(
         written.append(renewing.data[CONF_REFRESH_TOKEN])
 
     hass.bus.async_listen_once(EVENT_HOMEASSISTANT_FINAL_WRITE, final_write)
+    hass.loop.call_later(0.05, answered.set)
     await hass.async_stop()
     assert written == ["a-new-refresh-token"]
 
 
-async def test_unloading_itself_waits_for_a_renewal(
+async def test_a_renewal_outlasting_the_unload_is_kept_at_a_stop(
+    hass: HomeAssistant, renewing: MockConfigEntry, answered: asyncio.Event
+) -> None:
+    """The entry has gone by then, and the renewal it started has not."""
+    written: list[str] = []
+
+    @callback
+    def final_write(_event: Event) -> None:
+        written.append(renewing.data[CONF_REFRESH_TOKEN])
+
+    hass.bus.async_listen_once(EVENT_HOMEASSISTANT_FINAL_WRITE, final_write)
+    async with asyncio.timeout(5):
+        # Unloading does not wait for it.
+        assert await hass.config_entries.async_unload(renewing.entry_id)
+    assert renewing.data[CONF_REFRESH_TOKEN] == "a-refresh-token"
+    hass.loop.call_later(0.05, answered.set)
+    await hass.async_stop()
+    assert written == ["a-new-refresh-token"]
+
+
+async def test_a_reload_cancelled_during_a_renewal_can_be_done_again(
+    hass: HomeAssistant, renewing: MockConfigEntry, answered: asyncio.Event
+) -> None:
+    """A script stopped while it reloads the entry cancels the reload.
+
+    Home Assistant leaves an entry whose unload is cancelled as it is, and
+    refuses to load it again until it is restarted itself.
+    """
+    reloading = asyncio.create_task(hass.config_entries.async_reload(renewing.entry_id))
+    async with asyncio.timeout(5):
+        while renewing.state is not ConfigEntryState.SETUP_IN_PROGRESS:
+            await asyncio.sleep(0)
+    reloading.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await reloading
+
+    # The renewal is still under way, and this waits for what it brings.
+    assert renewing.data[CONF_REFRESH_TOKEN] == "a-refresh-token"
+    hass.loop.call_later(0.05, answered.set)
+    assert await hass.config_entries.async_reload(renewing.entry_id)
+    loaded = renewing.runtime_data.api
+    assert loaded.tokens.refresh_token == "a-new-refresh-token"
+
+
+@pytest.mark.parametrize("stopping", [False, True])
+async def test_what_is_going_away_starts_no_renewal(
+    hass: HomeAssistant,
+    renewing: MockConfigEntry,
+    answered: asyncio.Event,
+    stopping: bool,
+) -> None:
+    """A command can outlive a reload or a stop and have its token refused then.
+
+    Renewing for it spent the refresh token the entry had been loaded with
+    again, or brought one that nobody was left to write.
+    """
+    old = renewing.runtime_data.api
+    answered.set()
+    if stopping:
+        await hass.async_stop()
+    else:
+        assert await hass.config_entries.async_reload(renewing.entry_id)
+    with (
+        patch.object(AegAuth, "refresh") as refresh,
+        pytest.raises(AegConnectionError),
+    ):
+        await old._renew(rejected=old.tokens.access_token)
+    refresh.assert_not_called()
+
+
+async def test_nothing_is_set_up_once_home_assistant_is_stopping(
+    hass: HomeAssistant, renewing: MockConfigEntry, answered: asyncio.Event
+) -> None:
+    """A reload under way at a stop goes on, and nothing waits for it.
+
+    What it set up could start a renewal of its own after the clients there
+    were had been waited for.
+    """
+    before = renewing.runtime_data.api
+    answered.set()
+    hass.set_state(CoreState.stopping)
+    assert not await hass.config_entries.async_reload(renewing.entry_id)
+    hass.set_state(CoreState.running)
+    assert renewing.state is ConfigEntryState.SETUP_RETRY
+    assert hass.data[_CLIENTS] == {renewing.entry_id: before}
+
+
+async def test_removing_an_account_forgets_its_client(
     hass: HomeAssistant, renewing: MockConfigEntry
 ) -> None:
-    """What is left to run after unloading is given ten seconds, and no more.
-
-    A renewal slower than that was still running when the entry was loaded
-    again, which read the refresh token it had just spent.
-    """
-    kept: list[str] = []
-
-    async def unload(hass: HomeAssistant, entry: MockConfigEntry) -> bool:
-        unloaded = await async_unload_entry(hass, entry)
-        kept.append(entry.data[CONF_REFRESH_TOKEN])
-        return unloaded
-
-    with patch("custom_components.aeg.async_unload_entry", unload):
-        assert await hass.config_entries.async_unload(renewing.entry_id)
-    assert kept == ["a-new-refresh-token"]
+    """The renewal ends with no entry to write to, which is not a failure."""
+    async with asyncio.timeout(5):
+        await hass.config_entries.async_remove(renewing.entry_id)
+    assert not hass.data[_CLIENTS]
 
 
 @pytest.mark.parametrize(("country", "region"), [("BE", "eu"), ("US", "us")])
 async def test_signing_in_again_during_a_renewal_keeps_the_new_sign_in(
-    hass: HomeAssistant, renewing: MockConfigEntry, country: str, region: str
+    hass: HomeAssistant,
+    renewing: MockConfigEntry,
+    answered: asyncio.Event,
+    country: str,
+    region: str,
 ) -> None:
     """The renewal ends after the sign in, and brings the old login's pair.
 
@@ -451,6 +542,7 @@ async def test_signing_in_again_during_a_renewal_keeps_the_new_sign_in(
         )
         assert result["reason"] == "reconfigure_successful"
         # Loading the entry again waits for the renewal to end.
+        answered.set()
         await hass.async_block_till_done()
 
     assert renewing.data[CONF_REFRESH_TOKEN] == "a-signed-in-refresh-token"

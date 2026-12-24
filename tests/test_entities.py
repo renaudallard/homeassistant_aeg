@@ -108,6 +108,7 @@ def api() -> AsyncMock:
     mock.appliance_info.return_value = _fixture("wm-info")
     # How long the token has left is asked for, not awaited.
     mock.seconds_until_renewal = MagicMock(return_value=43200.0)
+    mock.close = MagicMock()
     return mock
 
 

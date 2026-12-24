@@ -93,6 +93,7 @@ class AegApi:
         self._on_tokens = on_tokens
         self._lock = asyncio.Lock()
         self._renewal: asyncio.Task[None] | None = None
+        self._closed = False
 
     @property
     def tokens(self) -> Tokens:
@@ -132,6 +133,8 @@ class AegApi:
         second time.
         """
         if self._renewal is None or self._renewal.done():
+            if self._closed:
+                raise AegConnectionError("not renewed, the account is being unloaded")
             self._renewal = asyncio.create_task(self._refresh_and_store())
             # Read, so that a failure nobody stayed to hear about is not
             # reported as one nobody retrieved.
@@ -143,6 +146,14 @@ class AegApi:
         # caller has gone reports the renewal failing with a traceback.
         await asyncio.wait({renewal})
         renewal.result()
+
+    def close(self) -> None:
+        """Start no renewal from here on. One under way is still kept.
+
+        Whatever loads the entry next has the same refresh token, and only one
+        of the two could spend it.
+        """
+        self._closed = True
 
     async def settle(self) -> None:
         """Wait for a renewal under way to be kept, however it ends.
