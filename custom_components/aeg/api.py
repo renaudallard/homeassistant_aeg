@@ -35,7 +35,6 @@ new pair through a listener.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -139,7 +138,11 @@ class AegApi:
             self._renewal.add_done_callback(
                 lambda task: task.cancelled() or task.exception()
             )
-        await asyncio.shield(self._renewal)
+        renewal = self._renewal
+        # Waited for rather than shielded: before Python 3.14.9 a shield whose
+        # caller has gone reports the renewal failing with a traceback.
+        await asyncio.wait({renewal})
+        renewal.result()
 
     async def settle(self) -> None:
         """Wait for a renewal under way to be kept, however it ends.
@@ -153,8 +156,7 @@ class AegApi:
         if renewal is not None and not renewal.done():
             # How it went is for whoever asked for it. Unloading only needs
             # it over with.
-            with contextlib.suppress(Exception):
-                await asyncio.shield(renewal)
+            await asyncio.wait({renewal})
 
     async def _access_token(self) -> str:
         async with self._lock:

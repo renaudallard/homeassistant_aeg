@@ -36,6 +36,7 @@ Home Assistant as a reason to sign in again rather than as a call to retry.
 """
 
 import asyncio
+import gc
 import json
 import time
 from collections.abc import AsyncIterator
@@ -274,6 +275,54 @@ async def test_settling_waits_for_a_renewal_to_be_kept() -> None:
 
     # Nothing under way is nothing to wait for.
     await api.settle()
+
+
+async def test_a_renewal_failing_after_its_caller_has_gone_is_not_an_error() -> None:
+    """The entry going away cancels whoever asked, and the network can be down.
+
+    Python before 3.14.9 reports a shielded task that fails after that with a
+    traceback, for a renewal the next start simply tries again.
+    """
+    answered = asyncio.Event()
+
+    async def refresh(tokens: Tokens) -> Tokens:
+        await answered.wait()
+        raise AegConnectionError("no network")
+
+    auth = AsyncMock()
+    auth.refresh.side_effect = refresh
+    api = _api(auth, Tokens("an-access-token", "a-refresh-token", time.time() - 10))
+    reported: list[dict[str, Any]] = []
+    asyncio.get_running_loop().set_exception_handler(
+        lambda loop, context: reported.append(context)
+    )
+
+    asking = asyncio.create_task(api.authorization())
+    await asyncio.sleep(0)
+    asking.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asking
+
+    # Unloading waits for it too, may be stopped doing so, and never hears of
+    # the failure, which is for whoever asked.
+    stopped = asyncio.create_task(api.settle())
+    settling = asyncio.create_task(api.settle())
+    await asyncio.sleep(0)
+    stopped.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await stopped
+    answered.set()
+    await settling
+    await asyncio.sleep(0)
+    assert reported == []
+
+    # Whoever is still there does hear of it.
+    with pytest.raises(AegConnectionError):
+        await api.authorization()
+
+    # Nor is the one nobody heard of reported once it is thrown away.
+    gc.collect()
+    assert reported == []
 
 
 @pytest.fixture
