@@ -37,8 +37,8 @@ import logging
 from dataclasses import dataclass
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
-from homeassistant.const import CONF_COUNTRY, Platform
-from homeassistant.core import HomeAssistant
+from homeassistant.const import CONF_COUNTRY, EVENT_HOMEASSISTANT_STOP, Platform
+from homeassistant.core import Event, HomeAssistant
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -126,6 +126,18 @@ async def async_setup_entry(hass: HomeAssistant, entry: AegConfigEntry) -> bool:
     # it up fails and is tried again, is finished before the tokens are read
     # for the next try.
     entry.async_on_unload(api.settle)
+
+    async def settle_at_stop(_event: Event) -> None:
+        """Keep a renewal under way when Home Assistant stops.
+
+        Stopping does not unload the entry, and Home Assistant does not know
+        of the renewal, which is a task of its own, to wait for it.
+        """
+        await api.settle()
+
+    entry.async_on_unload(
+        hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, settle_at_stop)
+    )
 
     # The first refresh reads what every appliance can do and what it is
     # doing, and proves the stored tokens still work while it is at it.

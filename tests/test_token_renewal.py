@@ -36,19 +36,39 @@ Home Assistant as a reason to sign in again rather than as a call to retry.
 """
 
 import asyncio
+import json
 import time
+from collections.abc import AsyncIterator
+from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.const import (
+    CONF_COUNTRY,
+    CONF_EMAIL,
+    EVENT_HOMEASSISTANT_FINAL_WRITE,
+)
+from homeassistant.core import Event, HomeAssistant, callback
+from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.aeg.api import AegApi
 from custom_components.aeg.auth import AegAuth, Tokens
+from custom_components.aeg.const import (
+    CONF_ACCESS_TOKEN,
+    CONF_BASE_URL,
+    CONF_EXPIRES_AT,
+    CONF_REFRESH_TOKEN,
+    CONF_WS_URL,
+    DOMAIN,
+)
 from custom_components.aeg.errors import (
     AegAuthError,
     AegConnectionError,
     AegTooManyRequests,
 )
+
+FIXTURES = Path(__file__).parent / "fixtures"
 
 
 def _api(auth: AsyncMock, tokens: Tokens) -> AegApi:
@@ -252,3 +272,68 @@ async def test_settling_waits_for_a_renewal_to_be_kept() -> None:
 
     # Nothing under way is nothing to wait for.
     await api.settle()
+
+
+@pytest.fixture
+async def renewing(hass: HomeAssistant) -> AsyncIterator[MockConfigEntry]:
+    """A loaded entry in the middle of a renewal that takes a moment longer."""
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_EMAIL: "someone@example.com",
+            CONF_COUNTRY: "BE",
+            CONF_BASE_URL: "https://api.eu.ocp.electrolux.one",
+            CONF_WS_URL: "wss://ws.eu.ocp.electrolux.one",
+            CONF_ACCESS_TOKEN: "an-access-token",
+            CONF_REFRESH_TOKEN: "a-refresh-token",
+            CONF_EXPIRES_AT: time.time() + 43200,
+        },
+    )
+    entry.add_to_hass(hass)
+    asked = asyncio.Event()
+
+    async def refresh(self: AegAuth, tokens: Tokens) -> Tokens:
+        asked.set()
+        await asyncio.sleep(0.2)
+        return Tokens("a-new-token", "a-new-refresh-token", time.time() + 43200)
+
+    def answer(name: str) -> AsyncMock:
+        return AsyncMock(
+            return_value=json.loads((FIXTURES / f"{name}.json").read_text())
+        )
+
+    with (
+        patch.object(AegAuth, "refresh", refresh),
+        patch.object(AegApi, "appliances", answer("wm-appliances")),
+        patch.object(AegApi, "capabilities", answer("wm-capabilities")),
+        patch.object(AegApi, "appliance_info", answer("wm-info")),
+        patch("custom_components.aeg.coordinator.AegStream", autospec=True),
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        asking = asyncio.create_task(
+            entry.runtime_data.api._renew(rejected="an-access-token")
+        )
+        await asked.wait()
+        assert entry.data[CONF_REFRESH_TOKEN] == "a-refresh-token"
+        yield entry
+        await asking
+
+
+async def test_a_renewal_under_way_at_a_stop_is_kept(
+    hass: HomeAssistant, renewing: MockConfigEntry
+) -> None:
+    """Home Assistant writes the entries a last time and is gone.
+
+    It does not wait for what was already running when it was told to stop, so
+    the last write held the refresh token the renewal had just spent.
+    """
+    written: list[str] = []
+
+    @callback
+    def final_write(_event: Event) -> None:
+        written.append(renewing.data[CONF_REFRESH_TOKEN])
+
+    hass.bus.async_listen_once(EVENT_HOMEASSISTANT_FINAL_WRITE, final_write)
+    await hass.async_stop()
+    assert written == ["a-new-refresh-token"]
