@@ -30,8 +30,11 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           # Pinned: an upstream release of Home Assistant or of the test shim
-          # would otherwise turn main red without anything here changing.
+          # would otherwise turn main red without anything here changing. What
+          # they pull in is held to the versions Home Assistant ships with, so
+          # the release in the address goes with the one below.
           pip install \
+            -c https://raw.githubusercontent.com/home-assistant/core/2026.9.1/homeassistant/package_constraints.txt \
             ruff==0.16.3 \
             mypy==2.3.1 \
             pytest==9.0.3 \
