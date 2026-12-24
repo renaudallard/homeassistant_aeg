@@ -52,6 +52,7 @@ from homeassistant.const import (
 from homeassistant.core import Event, HomeAssistant, callback
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
+from custom_components.aeg import async_unload_entry
 from custom_components.aeg.api import AegApi
 from custom_components.aeg.auth import AegAuth, Tokens
 from custom_components.aeg.const import (
@@ -337,3 +338,23 @@ async def test_a_renewal_under_way_at_a_stop_is_kept(
     hass.bus.async_listen_once(EVENT_HOMEASSISTANT_FINAL_WRITE, final_write)
     await hass.async_stop()
     assert written == ["a-new-refresh-token"]
+
+
+async def test_unloading_itself_waits_for_a_renewal(
+    hass: HomeAssistant, renewing: MockConfigEntry
+) -> None:
+    """What is left to run after unloading is given ten seconds, and no more.
+
+    A renewal slower than that was still running when the entry was loaded
+    again, which read the refresh token it had just spent.
+    """
+    kept: list[str] = []
+
+    async def unload(hass: HomeAssistant, entry: MockConfigEntry) -> bool:
+        unloaded = await async_unload_entry(hass, entry)
+        kept.append(entry.data[CONF_REFRESH_TOKEN])
+        return unloaded
+
+    with patch("custom_components.aeg.async_unload_entry", unload):
+        assert await hass.config_entries.async_unload(renewing.entry_id)
+    assert kept == ["a-new-refresh-token"]

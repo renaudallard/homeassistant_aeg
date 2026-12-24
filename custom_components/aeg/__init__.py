@@ -269,8 +269,14 @@ async def async_unload_entry(hass: HomeAssistant, entry: AegConfigEntry) -> bool
     it to that keeps a pushed change from arriving while the entities it would
     be about are being taken away. Nothing more is arranged from here on
     either, since a look already under way is let finish.
+
+    A renewal is waited for here as well as in the callback above, which Home
+    Assistant gives up on after ten seconds and the cloud may take longer. It
+    comes last, once no entity is left to send something that starts another.
     """
     coordinator = entry.runtime_data.coordinator
     coordinator.stop_waiting()
     await coordinator.stop_stream()
-    return await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    unloaded = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+    await entry.runtime_data.api.settle()
+    return unloaded

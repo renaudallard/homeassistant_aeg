@@ -460,7 +460,8 @@ reason. Renewing a token that was issued moments earlier is refused with a 429,
 which is not a failure while the token in hand still works, so it is kept. A
 renewal under way when the entry is unloaded or reloaded, or when Home Assistant
 stops, is waited for, so the next start reads the new pair rather than the one
-it has just spent.
+it has just spent. That can hold up a reload or a stop for as long as the cloud
+takes to answer, thirty seconds at most.
 
 ## Branding
 
