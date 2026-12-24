@@ -68,7 +68,10 @@ from custom_components.aeg.const import (
     CONF_WS_URL,
     DOMAIN,
 )
-from custom_components.aeg.coordinator import capability_store
+from custom_components.aeg.coordinator import (
+    SCAN_INTERVAL_STREAMING,
+    capability_store,
+)
 from custom_components.aeg.entity import as_set, pretty
 from custom_components.aeg.errors import AegConnectionError, AegRefused
 from custom_components.aeg.http import tag
@@ -2366,6 +2369,39 @@ async def test_a_look_under_way_at_unload_arranges_nothing_after_it(
     await look
     assert await unloading
     assert not coordinator._endings
+
+
+@pytest.mark.parametrize("why", ["the stream dropped", "a link", "a cycle ended"])
+async def test_unloading_does_not_wait_for_a_look(
+    hass: HomeAssistant, entry: MockConfigEntry, api: AsyncMock, why: str
+) -> None:
+    """Home Assistant gives what the entry started ten seconds to finish.
+
+    A reload cancelled in that time, by a script that was stopped for one,
+    left the entry stuck until Home Assistant was restarted.
+    """
+    await _setup(hass, entry, api)
+    coordinator = entry.runtime_data.coordinator
+    asked = asyncio.Event()
+
+    async def never() -> None:
+        asked.set()
+        await asyncio.Event().wait()
+
+    api.appliances.side_effect = never
+    if why == "the stream dropped":
+        coordinator.update_interval = SCAN_INTERVAL_STREAMING
+        coordinator._streaming(False)
+    elif why == "a link":
+        coordinator._pushed({"Payload": {"url": "/somewhere"}})
+    else:
+        nearly = next(iter(coordinator.data.values()))
+        nearly.reported.update(applianceState="RUNNING", timeToEnd=30)
+        with patch("custom_components.aeg.coordinator.AFTER_THE_END", 0):
+            coordinator._look_again_when_it_ends(coordinator.data)
+    async with asyncio.timeout(5):
+        await asked.wait()
+        assert await hass.config_entries.async_unload(entry.entry_id)
 
 
 async def test_fields_first_reported_one_push_at_a_time_load_it_once(

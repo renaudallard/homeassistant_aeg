@@ -622,7 +622,7 @@ class AegCoordinator(DataUpdateCoordinator[dict[str, Appliance]]):
             def _look(_now: datetime, appliance_id: str = appliance.id) -> None:
                 self._endings.pop(appliance_id, None)
                 _LOGGER.debug("%s should have finished, looking", tag(appliance_id))
-                entry.async_create_task(
+                entry.async_create_background_task(
                     self.hass, self.async_request_refresh(), "AEG look"
                 )
 
@@ -634,9 +634,11 @@ class AegCoordinator(DataUpdateCoordinator[dict[str, Appliance]]):
     def stop_waiting(self) -> None:
         """Give up on any look arranged for after a cycle ends, and arrange no more.
 
-        A look asked for before the entry started going is let finish rather
-        than cut short, and what it reads would otherwise arrange another, or
-        load an entry that has been unloaded or deleted.
+        A look asked for here is in the background, so unloading cuts it short
+        rather than waiting for it: an unload cancelled while it waits leaves
+        the entry stuck. One that a command brought on is let finish, and what
+        it reads would otherwise arrange another, or load an entry that has
+        been unloaded or deleted.
         """
         self._closing = True
         for cancel in self._endings.values():
@@ -687,7 +689,7 @@ class AegCoordinator(DataUpdateCoordinator[dict[str, Appliance]]):
             self.async_update_listeners()
         elif elsewhere(message) and self.config_entry is not None and not self._closing:
             _LOGGER.debug("a change was pushed as a link to it, looking")
-            self.config_entry.async_create_task(
+            self.config_entry.async_create_background_task(
                 self.hass, self.async_request_refresh(), "AEG look"
             )
 
@@ -708,7 +710,9 @@ class AegCoordinator(DataUpdateCoordinator[dict[str, Appliance]]):
         # it forward. Asking now is what does, and the entry owns the asking so
         # that a stream dropping as the entry goes away leaves nothing behind
         # to ask about an account that has gone.
-        entry.async_create_task(self.hass, self.async_request_refresh(), "AEG look")
+        entry.async_create_background_task(
+            self.hass, self.async_request_refresh(), "AEG look"
+        )
 
     async def send(self, appliance_id: str, path: str, value: Any) -> None:
         """Send one field, nested the way the appliance reports it back.

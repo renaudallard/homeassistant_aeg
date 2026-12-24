@@ -304,7 +304,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: AegConfigEntry) -> bool
     which does nothing the second time. Stopping it here rather than leaving
     it to that keeps a pushed change from arriving while the entities it would
     be about are being taken away. Nothing more is arranged from here on
-    either, since a look already under way is let finish.
+    either, since a look that a command brought on is let finish.
     """
     coordinator = entry.runtime_data.coordinator
     coordinator.stop_waiting()
