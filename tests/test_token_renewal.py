@@ -482,8 +482,13 @@ async def test_nothing_is_set_up_once_home_assistant_is_stopping(
     """
     before = renewing.runtime_data.api
     answered.set()
-    hass.set_state(CoreState.stopping)
-    assert not await hass.config_entries.async_reload(renewing.entry_id)
+
+    async def register(hass: HomeAssistant, version: str) -> None:
+        hass.set_state(CoreState.stopping)
+
+    # As late as it can land before there is a client to go through.
+    with patch("custom_components.aeg.cards.register", register):
+        assert not await hass.config_entries.async_reload(renewing.entry_id)
     hass.set_state(CoreState.running)
     assert renewing.state is ConfigEntryState.SETUP_RETRY
     assert hass.data[_CLIENTS] == {renewing.entry_id: before}

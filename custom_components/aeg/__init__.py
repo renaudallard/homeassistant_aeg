@@ -118,12 +118,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: AegConfigEntry) -> bool:
         # with. It is waited for here and not there, because an unload that is
         # cancelled leaves the entry stuck until Home Assistant restarts.
         await previous.settle()
-    if hass.is_stopping:
-        # The stop has been through the clients, and would not wait for a
-        # renewal of this one.
-        raise ConfigEntryNotReady("Home Assistant is stopping")
     version = (await async_get_integration(hass, DOMAIN)).version or "0"
     await cards.register(hass, version)
+    if hass.is_stopping:
+        # The stop has been through the clients, and would not wait for a
+        # renewal of this one. Nothing is awaited from here until it is known.
+        raise ConfigEntryNotReady("Home Assistant is stopping")
     session = async_get_clientsession(hass)
     country = entry.data[CONF_COUNTRY]
     # Entries made before there were two of them hold no brand and are AEG.
