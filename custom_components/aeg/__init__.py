@@ -36,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.const import CONF_COUNTRY, EVENT_HOMEASSISTANT_STOP, Platform
@@ -58,6 +59,7 @@ from .const import (
     CONF_REFRESH_TOKEN,
     CONF_WS_URL,
     DOMAIN,
+    OCP_BASE_URL,
     Brand,
     brand_for,
 )
@@ -248,6 +250,16 @@ def _forget_what_is_gone(
         registry.async_remove(existing.entity_id)
 
 
+def _same_region(one: str, other: str) -> bool:
+    """Whether two addresses are in the same region, as far as they name one.
+
+    api.eu.ocp.electrolux.one and ws.eu.ocp.electrolux.one are. The global
+    address, which an account can be on instead, names none.
+    """
+    hosts = (urlsplit(url).hostname or "" for url in (one, other, OCP_BASE_URL))
+    return len({host.partition(".")[2] for host in hosts}) < 3
+
+
 async def _stream_url(
     hass: HomeAssistant,
     entry: AegConfigEntry,
@@ -260,12 +272,15 @@ async def _stream_url(
     and kept. One the lookup names none for is asked again on the next start.
     Without it the integration polls, which is worse but works.
 
+    One of another region than the appliances is looked up again. Changing the
+    country could leave the old country's behind until 2026.12.4, for good.
+
     Signing in again since this setup began can move the entry to another
     country or brand than the one asked for here. That loads the entry again,
     which finds its own, so this one is dropped.
     """
     stored = entry.data.get(CONF_WS_URL)
-    if stored:
+    if stored and _same_region(stored, entry.data[CONF_BASE_URL]):
         return str(stored)
     try:
         url = (await auth.identity_provider()).ws_base_url

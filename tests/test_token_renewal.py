@@ -722,3 +722,65 @@ async def test_moving_account_during_a_setup_keeps_the_new_stream(
         await hass.async_block_till_done()
         assert entry.state is ConfigEntryState.LOADED
         assert entry.data[CONF_WS_URL] == us.ws_base_url
+
+
+@pytest.mark.parametrize(
+    ("base", "stream"),
+    [
+        ("https://api.ocp.electrolux.one", "wss://ws.eu.ocp.electrolux.one"),
+        ("https://api.eu.ocp.electrolux.one", "wss://ws.ocp.electrolux.one"),
+        ("https://api.ocp.electrolux.one", "wss://ws.ocp.electrolux.one"),
+    ],
+)
+async def test_a_global_address_is_in_no_other_region(
+    hass: HomeAssistant, base: str, stream: str
+) -> None:
+    """An account can be on it, and its stream is not to be asked for each start."""
+    entry = _entry(hass, **{CONF_BASE_URL: base, CONF_WS_URL: stream})
+    with (
+        _washing_machine(),
+        patch.object(AegAuth, "identity_provider") as look_up,
+        patch("custom_components.aeg.AegCoordinator.start_stream") as start,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    look_up.assert_not_called()
+    start.assert_called_once_with(stream)
+
+
+@pytest.mark.parametrize(
+    ("held", "looked_up", "opened"),
+    [
+        ("us", True, "us"),
+        ("eu", True, "us"),
+        # Left for the next start, and polling until then.
+        ("eu", False, None),
+    ],
+)
+async def test_a_stream_of_another_region_is_looked_up_again(
+    hass: HomeAssistant, held: str, looked_up: bool, opened: str | None
+) -> None:
+    """Changing the country could leave the old one's address in the entry."""
+    us = _provider("us")
+    entry = _entry(
+        hass,
+        **{
+            CONF_COUNTRY: "US",
+            CONF_BASE_URL: us.http_base_url,
+            CONF_WS_URL: _provider(held).ws_base_url,
+        },
+    )
+    look_up = AsyncMock(
+        return_value=us, side_effect=None if looked_up else AegConnectionError("down")
+    )
+    with (
+        _washing_machine(),
+        patch.object(AegAuth, "identity_provider", look_up),
+        patch("custom_components.aeg.AegCoordinator.start_stream") as start,
+    ):
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+    # The right one costs nothing.
+    assert look_up.await_count == (held != "us")
+    start.assert_called_once_with(_provider(opened).ws_base_url if opened else "")
+    assert entry.data[CONF_WS_URL] == _provider(opened or held).ws_base_url
