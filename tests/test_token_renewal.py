@@ -38,6 +38,7 @@ Home Assistant as a reason to sign in again rather than as a call to retry.
 import asyncio
 import gc
 import json
+import logging
 import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import contextmanager
@@ -53,6 +54,7 @@ from homeassistant.const import (
     CONF_EMAIL,
     CONF_PASSWORD,
     EVENT_HOMEASSISTANT_FINAL_WRITE,
+    EVENT_HOMEASSISTANT_STOP,
 )
 from homeassistant.core import CoreState, Event, HomeAssistant, callback
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -504,6 +506,65 @@ async def test_what_is_going_away_starts_no_renewal(
     ):
         await old._renew(rejected=old.tokens.access_token)
     refresh.assert_not_called()
+
+
+@pytest.mark.parametrize("working", [True, False])
+@pytest.mark.parametrize("stopping", [True, False])
+async def test_a_look_refused_while_going_away_changes_nothing(
+    hass: HomeAssistant,
+    caplog: pytest.LogCaptureFixture,
+    stopping: bool,
+    working: bool,
+) -> None:
+    """A command is followed by a look, which is let finish.
+
+    Its token being refused then was logged as a failed update, and made every
+    entity unavailable when it was Home Assistant that was stopping. Nor is it
+    the cloud having recovered, when the look before had failed.
+    """
+    entry = _entry(hass, **{CONF_WS_URL: "wss://ws.eu.ocp.electrolux.one"})
+    asked = asyncio.Event()
+    refused = asyncio.Event()
+    listing = AegApi.appliances
+
+    async def request(_session: Any, method: str, *_: Any, **__: Any) -> Any:
+        if method == "PUT":
+            return 200, {}
+        asked.set()
+        await refused.wait()
+        return 401, {}
+
+    with _washing_machine():
+        assert await hass.config_entries.async_setup(entry.entry_id)
+        await hass.async_block_till_done()
+        coordinator = entry.runtime_data.coordinator
+        before = coordinator.data
+        if not working:
+            down = AsyncMock(side_effect=AegConnectionError("down"))
+            with patch.object(AegApi, "appliances", down):
+                await coordinator.async_refresh()
+        assert coordinator.last_update_success is working
+        caplog.clear()
+        with (
+            patch.object(AegApi, "appliances", listing),
+            patch("custom_components.aeg.api.http.request", request),
+        ):
+            command = asyncio.create_task(
+                coordinator.send(next(iter(before)), "waterSoftenerMode", "HARD")
+            )
+            async with asyncio.timeout(5):
+                await asked.wait()
+            if stopping:
+                hass.bus.async_fire(EVENT_HOMEASSISTANT_STOP)
+                await asyncio.sleep(0)
+            else:
+                assert await hass.config_entries.async_unload(entry.entry_id)
+            refused.set()
+            await command
+    assert coordinator.last_update_success is working
+    assert coordinator.data is before
+    assert not [one for one in caplog.records if one.levelno >= logging.ERROR]
+    assert "recovered" not in caplog.text
 
 
 async def test_nothing_is_set_up_once_home_assistant_is_stopping(

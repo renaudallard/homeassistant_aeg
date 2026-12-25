@@ -64,6 +64,14 @@ class AegRefused(AegConnectionError):
     """
 
 
+class AegClosed(AegConnectionError):
+    """The client has been closed, and does not renew its token any more.
+
+    The entry is going away or Home Assistant is stopping, so nothing is wrong
+    with the service or with the account.
+    """
+
+
 class AegBackendError(AegConnectionError):
     """The service answered with a server side failure."""
 

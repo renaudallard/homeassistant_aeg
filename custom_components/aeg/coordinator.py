@@ -59,7 +59,7 @@ from .capability import (
     value_at,
 )
 from .const import BRANDS, CONF_REFRESH_TOKEN, DOMAIN
-from .errors import AegAuthError, AegError, AegRefused
+from .errors import AegAuthError, AegClosed, AegError, AegRefused
 from .http import tag
 from .triggers import Override, evaluate
 from .websocket import AegStream, apply, elsewhere, metrics
@@ -461,6 +461,14 @@ class AegCoordinator(DataUpdateCoordinator[dict[str, Appliance]]):
             self._meanwhile = meanwhile
             try:
                 listed = await self.api.appliances()
+            except AegClosed as err:
+                # A look a command brought on, with the entry going away or
+                # Home Assistant stopping under it. No fault to report, and no
+                # recovery either when the look before it had failed.
+                if not self.last_update_success:
+                    raise UpdateFailed(str(err)) from err
+                _LOGGER.debug("nothing new to tell: %s", err)
+                return self.data
             except AegAuthError as err:
                 # Polling stops here until the account is signed in to again,
                 # and the stream would go on offering the refused token every

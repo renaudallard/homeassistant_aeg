@@ -53,6 +53,7 @@ from .const import (
 )
 from .errors import (
     AegAuthError,
+    AegClosed,
     AegConnectionError,
     AegRefused,
     AegTooManyRequests,
@@ -134,7 +135,7 @@ class AegApi:
         """
         if self._renewal is None or self._renewal.done():
             if self._closed:
-                raise AegConnectionError("not renewed, this client is being closed")
+                raise AegClosed("not renewed, this client is being closed")
             self._renewal = asyncio.create_task(self._refresh_and_store())
             # Read, so that a failure nobody stayed to hear about is not
             # reported as one nobody retrieved.
